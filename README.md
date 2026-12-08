@@ -14,12 +14,22 @@ you press Send yourself.
 | `search_email` | Gmail search syntax across one, several or all mailboxes |
 | `read_email` | Full text of one message (attachments listed by name) |
 | `read_thread` | A whole conversation |
-| `create_draft` | Saves a plain-text draft (new or reply / reply-all) in the chosen mailbox |
+| `create_draft` | Saves a plain-text draft (new or reply / reply-all) in the chosen mailbox and returns a one-time approval link |
+| `request_send` | Returns a fresh approval link for an existing draft (e.g. one you edited) |
 
-It **cannot send, delete, archive, label, forward or change settings**. Every
-Gmail call passes through an allowlist (`src/gmail.ts`, `assertAllowed`) that
-permits only read endpoints and `POST /drafts`; tests prove send/trash/modify
-are refused.
+## Approve-to-send
+
+Claude never sends. It saves a draft and hands you a link (valid 72 hours,
+single use). Opening it requires your Google sign-in; the page shows the exact
+From / To / Cc / Bcc / Subject / body, with a red warning if any recipient is in
+`STRATEGIC_DOMAINS`. Only pressing **Send now** sends, and only if the draft is
+unchanged since the page loaded. Each send is logged in KV (`sent:*`, 180 days).
+
+Every Gmail call passes through an allowlist (`src/gmail.ts`, `assertAllowed`)
+that permits only read endpoints, draft creation and reading. `drafts/send` is
+reachable only with an `ApprovedSend` value, which only `src/approve.ts`
+creates after the checks above; a test asserts the MCP layer never references
+it. Delete, trash, modify, labels, forwarding and settings are unreachable.
 
 ## Security model
 

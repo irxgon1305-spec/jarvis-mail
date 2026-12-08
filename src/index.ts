@@ -8,30 +8,10 @@ import { randomToken, sha256b64url, signPayload, verifyPayload } from "./crypto"
 import type { Env, OwnerProps } from "./env";
 import { isOwner } from "./env";
 import { MAILBOX_SCOPES, SIGN_IN_SCOPES, emailFromIdToken, exchangeCode, googleAuthUrl, revokeToken } from "./google";
+import { approveGet, approvePost } from "./approve";
 import { esc, page } from "./html";
 import { mcpApiHandler } from "./mcp";
-
-const SESSION_COOKIE = "__Host-jm_session";
-const STATE_COOKIE = "__Host-jm_state";
-const SESSION_MS = 12 * 60 * 60 * 1000;
-
-function cookie(req: Request, name: string): string | null {
-  const raw = req.headers.get("cookie") ?? "";
-  for (const part of raw.split(/;\s*/)) {
-    const i = part.indexOf("=");
-    if (i > 0 && part.slice(0, i) === name) return part.slice(i + 1);
-  }
-  return null;
-}
-
-const setCookie = (name: string, value: string, maxAgeSec: number) =>
-  `${name}=${value}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=${maxAgeSec}`;
-
-function redirect(to: string, headers = new Headers()): Response {
-  headers.set("location", to);
-  headers.set("cache-control", "no-store");
-  return new Response(null, { status: 302, headers });
-}
+import { SESSION_COOKIE, SESSION_MS, STATE_COOKIE, cookie, csrfFor, redirect, safeNext, session, setCookie } from "./session";
 
 // ---------------- Claude sign-in (/authorize -> Google -> /callback) ----------------
 
@@ -107,18 +87,12 @@ async function callback(req: Request, env: Env): Promise<Response> {
 
 // ---------------- Owner admin pages (/accounts) ----------------
 
-interface Session { email: string; exp: number }
-interface FlowState { nonce: string; purpose: "login" | "link"; label?: string; verifier: string; exp: number }
+interface FlowState { nonce: string; purpose: "login" | "link"; label?: string; next?: string; verifier: string; exp: number }
 
-async function session(req: Request, env: Env): Promise<Session | null> {
-  const s = await verifyPayload<Session>(env.MASTER_KEY, cookie(req, SESSION_COOKIE));
-  return s && isOwner(env, s.email) ? s : null;
-}
-
-async function startGoogle(req: Request, env: Env, purpose: FlowState["purpose"], label?: string, loginHint?: string): Promise<Response> {
+async function startGoogle(req: Request, env: Env, purpose: FlowState["purpose"], label?: string, loginHint?: string, next?: string): Promise<Response> {
   const verifier = randomToken(48);
   const nonce = randomToken(24);
-  const st: FlowState = { nonce, purpose, label, verifier, exp: Date.now() + 10 * 60 * 1000 };
+  const st: FlowState = { nonce, purpose, label, next: safeNext(next), verifier, exp: Date.now() + 10 * 60 * 1000 };
   const headers = new Headers();
   headers.append("set-cookie", setCookie(STATE_COOKIE, await signPayload(env.MASTER_KEY, st), 600));
   const url = googleAuthUrl(env, {
@@ -151,7 +125,7 @@ async function accountsCallback(req: Request, env: Env): Promise<Response> {
       return page("Not allowed", `<h1>${esc(who.email)} is not an owner of this connector.</h1>`, 403, headers);
     }
     headers.append("set-cookie", setCookie(SESSION_COOKIE, await signPayload(env.MASTER_KEY, { email: who.email, exp: Date.now() + SESSION_MS }), SESSION_MS / 1000));
-    return redirect("/accounts", headers);
+    return redirect(safeNext(st.next) ?? "/accounts", headers);
   }
 
   // purpose === "link": the owner must already be signed in on this browser.
@@ -169,10 +143,6 @@ async function accountsCallback(req: Request, env: Env): Promise<Response> {
   }
   await saveAccount(env, { email: who.email, label: st.label ?? who.email.split("@")[0], linkedAt: new Date().toISOString(), scopes: tokens.scope ?? "" }, tokens.refresh_token);
   return redirect("/accounts?linked=" + encodeURIComponent(who.email), headers);
-}
-
-async function csrfFor(env: Env, s: Session): Promise<string> {
-  return sha256b64url(`${env.MASTER_KEY}|csrf|${s.email}|${s.exp}`);
 }
 
 async function accountsPage(req: Request, env: Env): Promise<Response> {
@@ -210,7 +180,10 @@ ${linked ? `<p class="warn">Linked ${esc(linked)}.</p>` : ""}
 }
 
 async function accountsPost(req: Request, env: Env, action: string): Promise<Response> {
-  if (action === "login") return startGoogle(req, env, "login");
+  if (action === "login") {
+    const next = req.headers.get("content-type")?.includes("form") ? String((await req.formData()).get("next") ?? "") : undefined;
+    return startGoogle(req, env, "login", undefined, undefined, next);
+  }
   const s = await session(req, env);
   if (!s) return redirect("/accounts");
   const form = await req.formData();
@@ -246,6 +219,8 @@ const defaultHandler = {
     try {
       if (url.pathname === "/authorize") return req.method === "POST" ? await authorizePost(req, env) : await authorizeGet(req, env);
       if (url.pathname === "/callback") return await callback(req, env);
+      const ap = /^\/approve\/([A-Za-z0-9_-]{20,})$/.exec(url.pathname);
+      if (ap) return req.method === "POST" ? await approvePost(req, env, ap[1]) : await approveGet(req, env, ap[1]);
       if (url.pathname === "/accounts" && req.method === "GET") return await accountsPage(req, env);
       if (url.pathname === "/accounts/callback" && req.method === "GET") return await accountsCallback(req, env);
       const m = /^\/accounts\/(login|link|unlink|logout)$/.exec(url.pathname);

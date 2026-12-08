@@ -22,7 +22,9 @@ npx wrangler kv namespace create ACCOUNTS_KV
 
 Edit `wrangler.jsonc`:
 - paste the two KV ids it printed,
-- set `OWNER_EMAILS` to your four addresses, comma-separated.
+- set `OWNER_EMAILS` to your four addresses, comma-separated,
+- optionally add `"STRATEGIC_DOMAINS": "embassy-domain.example,..."` under `vars`
+  for the red warning on the approval page.
 
 Generate the encryption key and store secrets (paste when asked):
 
@@ -93,6 +95,12 @@ claude.ai → **Settings → Connectors → Add custom connector**:
 Click **Connect**, approve, sign in with an owner address. Then make sure it's
 enabled for the Jarvis project. Try: *"Search all my inboxes for unread mail
 from the last 2 days."*
+
+## Sending
+
+Ask Jarvis to draft a reply. It returns an approval link; open it on your
+phone, sign in with Google (once a week), check the email and tap **Send now**.
+Or just send from the Drafts folder in iPhone Mail.
 
 ## Maintenance
 

@@ -65,7 +65,7 @@ describe("MCP endpoint", () => {
     expect(res.status).toBe(403);
   });
 
-  it("initializes and lists exactly the five read/draft tools", async () => {
+  it("initializes and lists exactly the six read/draft tools", async () => {
     const init = await rpc(env, {
       jsonrpc: "2.0", id: 1, method: "initialize",
       params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "1" } },
@@ -75,7 +75,7 @@ describe("MCP endpoint", () => {
     expect(ij.result.serverInfo.name).toBe("jarvis-mail");
     const res = await rpc(env, { jsonrpc: "2.0", id: 2, method: "tools/list" });
     const j = (await res.json()) as { result: { tools: Array<{ name: string }> } };
-    expect(j.result.tools.map((t) => t.name).sort()).toEqual(["create_draft", "list_accounts", "read_email", "read_thread", "search_email"]);
+    expect(j.result.tools.map((t) => t.name).sort()).toEqual(["create_draft", "list_accounts", "read_email", "read_thread", "request_send", "search_email"]);
   });
 
   it("searches all mailboxes, labelled per account", async () => {

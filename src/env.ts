@@ -14,6 +14,8 @@ export interface Env {
   OWNER_EMAILS: string;
   /** This Worker's public https URL, e.g. https://jarvis-mail.example.workers.dev */
   PUBLIC_URL: string;
+  /** Optional comma-separated domains that trigger a red "Strategic Account" warning on the approval page. */
+  STRATEGIC_DOMAINS?: string;
   /** Injected by OAuthProvider. */
   OAUTH_PROVIDER: OAuthHelpers;
 }

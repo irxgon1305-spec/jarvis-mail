@@ -11,20 +11,28 @@ const ALLOWED: Array<{ method: string; path: RegExp }> = [
   { method: "GET", path: /^\/gmail\/v1\/users\/me\/messages\/[A-Za-z0-9_-]+$/ },
   { method: "GET", path: /^\/gmail\/v1\/users\/me\/threads\/[A-Za-z0-9_-]+$/ },
   { method: "POST", path: /^\/gmail\/v1\/users\/me\/drafts$/ },
+  { method: "GET", path: /^\/gmail\/v1\/users\/me\/drafts\/[A-Za-z0-9_-]+$/ },
 ];
+
+// Sending is only reachable with an ApprovedSend, which only src/approve.ts
+// creates, after the owner signed in and pressed Send on the approval page.
+const SEND = { method: "POST", path: /^\/gmail\/v1\/users\/me\/drafts\/send$/ };
+declare const approvedBrand: unique symbol;
+export type ApprovedSend = { readonly [approvedBrand]: true; draftId: string };
 
 export class BlockedCallError extends Error {}
 
-export function assertAllowed(method: string, url: string): void {
+export function assertAllowed(method: string, url: string, approved?: ApprovedSend): void {
   const u = new URL(url);
   const m = method.toUpperCase();
-  if (u.origin !== "https://gmail.googleapis.com" || !ALLOWED.some((a) => a.method === m && a.path.test(u.pathname))) {
+  const isSend = approved !== undefined && m === SEND.method && SEND.path.test(u.pathname);
+  if (u.origin !== "https://gmail.googleapis.com" || (!isSend && !ALLOWED.some((a) => a.method === m && a.path.test(u.pathname)))) {
     throw new BlockedCallError(`Blocked Gmail call: ${m} ${u.pathname}. Jarvis Mail can only read and create drafts.`);
   }
 }
 
-export async function gmailFetch<T>(accessToken: string, method: "GET" | "POST", url: string, body?: unknown): Promise<T> {
-  assertAllowed(method, url);
+export async function gmailFetch<T>(accessToken: string, method: "GET" | "POST", url: string, body?: unknown, approved?: ApprovedSend): Promise<T> {
+  assertAllowed(method, url, approved);
   const res = await fetch(url, {
     method,
     headers: { authorization: `Bearer ${accessToken}`, ...(body ? { "content-type": "application/json" } : {}) },
@@ -268,4 +276,45 @@ export async function createDraft(token: string, raw: string, threadId?: string)
     message: { raw: b64urlEncode(new TextEncoder().encode(raw)), ...(threadId ? { threadId } : {}) },
   });
   return { draftId: res.id, messageId: res.message.id, threadId: res.message.threadId };
+}
+
+// ---------- reading a draft, and sending one (approval page only) ----------
+export interface DraftView {
+  draftId: string;
+  messageId: string;
+  threadId: string;
+  from: string;
+  to: string;
+  cc: string;
+  bcc: string;
+  subject: string;
+  body: string;
+  attachments: ExtractedBody["attachments"];
+  /** Changes whenever the draft is edited; the approval page re-checks it before sending. */
+  fingerprint: string;
+}
+
+export async function getDraft(token: string, draftId: string): Promise<DraftView> {
+  const d = await gmailFetch<{ id: string; message: GmailMessage }>(token, "GET", `${API}/drafts/${encodeURIComponent(draftId)}?format=full`);
+  const p = d.message.payload;
+  const b = extractBody(p);
+  const fpSource = JSON.stringify([d.id, d.message.id, p?.headers, b.text, b.attachments]);
+  const fp = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(fpSource)));
+  return {
+    draftId: d.id,
+    messageId: d.message.id,
+    threadId: d.message.threadId,
+    from: header(p, "From"),
+    to: header(p, "To"),
+    cc: header(p, "Cc"),
+    bcc: header(p, "Bcc"),
+    subject: header(p, "Subject"),
+    body: b.text,
+    attachments: b.attachments,
+    fingerprint: b64urlEncode(fp),
+  };
+}
+
+export async function sendDraft(token: string, approved: ApprovedSend): Promise<{ id: string; threadId: string }> {
+  return gmailFetch(token, "POST", `${API}/drafts/send`, { id: approved.draftId }, approved);
 }
