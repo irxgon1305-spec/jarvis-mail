@@ -22,9 +22,13 @@ export type ApprovedSend = { readonly [approvedBrand]: true; draftId: string };
 
 export class BlockedCallError extends Error {}
 
+const BATCH_URL = "https://www.googleapis.com/batch/gmail/v1";
+
 export function assertAllowed(method: string, url: string, approved?: ApprovedSend): void {
   const u = new URL(url);
   const m = method.toUpperCase();
+  // The batch endpoint is allowed only as a wrapper; batchGet checks every inner request.
+  if (m === "POST" && `${u.origin}${u.pathname}` === BATCH_URL && !u.search) return;
   const isSend = approved !== undefined && m === SEND.method && SEND.path.test(u.pathname);
   if (u.origin !== "https://gmail.googleapis.com" || (!isSend && !ALLOWED.some((a) => a.method === m && a.path.test(u.pathname)))) {
     throw new BlockedCallError(`Blocked Gmail call: ${m} ${u.pathname}. Jarvis Mail can only read and create drafts.`);
@@ -40,6 +44,56 @@ export async function gmailFetch<T>(accessToken: string, method: "GET" | "POST",
   });
   if (!res.ok) throw new Error(`Gmail API ${res.status}: ${(await res.text()).slice(0, 500)}`);
   return (await res.json()) as T;
+}
+
+/**
+ * Fetch many read-only Gmail GETs in one HTTP call (Gmail batch API), so a
+ * search across several mailboxes stays under Cloudflare's per-request
+ * subrequest limit. Every inner request must pass the same allowlist.
+ */
+export async function batchGet<T>(accessToken: string, urls: string[]): Promise<T[]> {
+  if (urls.length === 0) return [];
+  if (urls.length > 50) throw new Error("batchGet: at most 50 requests per batch");
+  for (const url of urls) assertAllowed("GET", url);
+  const boundary = `jm_${crypto.randomUUID()}`;
+  const body =
+    urls
+      .map((url, i) => {
+        const u = new URL(url);
+        return `--${boundary}\r\nContent-Type: application/http\r\nContent-ID: <item${i}>\r\n\r\nGET ${u.pathname}${u.search}\r\n\r\n`;
+      })
+      .join("") + `--${boundary}--`;
+  assertAllowed("POST", BATCH_URL);
+  const res = await fetch(BATCH_URL, {
+    method: "POST",
+    headers: { authorization: `Bearer ${accessToken}`, "content-type": `multipart/mixed; boundary=${boundary}` },
+    body,
+  });
+  if (!res.ok) throw new Error(`Gmail batch ${res.status}: ${(await res.text()).slice(0, 300)}`);
+  const respBoundary = /boundary="?([^";]+)"?/i.exec(res.headers.get("content-type") ?? "")?.[1];
+  if (!respBoundary) throw new Error("Gmail batch: missing response boundary");
+  const text = await res.text();
+  const out: T[] = new Array(urls.length);
+  for (const part of text.split(`--${respBoundary}`)) {
+    const id = /Content-ID:\s*<response-item(\d+)>/i.exec(part)?.[1];
+    if (id === undefined) continue;
+    const status = /HTTP\/1\.1 (\d{3})/.exec(part)?.[1];
+    const start = part.indexOf("{");
+    const end = part.lastIndexOf("}");
+    if (status !== "200" || start < 0) throw new Error(`Gmail batch item ${id} failed (${status ?? "?"}): ${part.slice(start, start + 200)}`);
+    out[Number(id)] = JSON.parse(part.slice(start, end + 1)) as T;
+  }
+  if (out.some((x) => x === undefined)) throw new Error("Gmail batch: missing responses");
+  return out;
+}
+
+export function decodeEntities(s: string): string {
+  return s
+    .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n)))
+    .replace(/&quot;/g, '"')
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&amp;/g, "&");
 }
 
 // ---------- types (subset of the Gmail API) ----------
@@ -131,7 +185,7 @@ export function summarize(m: GmailMessage) {
     subject: header(p, "Subject"),
     unread: m.labelIds?.includes("UNREAD") ?? false,
     labels: m.labelIds ?? [],
-    snippet: m.snippet ?? "",
+    snippet: decodeEntities(m.snippet ?? ""),
   };
 }
 
@@ -146,12 +200,13 @@ export async function searchMessages(token: string, query: string, max: number) 
   u.searchParams.set("maxResults", String(max));
   const list = await gmailFetch<{ messages?: Array<{ id: string }>; resultSizeEstimate?: number }>(token, "GET", u.toString());
   const ids = list.messages?.map((m) => m.id) ?? [];
-  const msgs = await Promise.all(
+  const msgs = await batchGet<GmailMessage>(
+    token,
     ids.map((id) => {
       const mu = new URL(`${API}/messages/${id}`);
       mu.searchParams.set("format", "metadata");
       for (const h of ["From", "To", "Cc", "Subject", "Date"]) mu.searchParams.append("metadataHeaders", h);
-      return gmailFetch<GmailMessage>(token, "GET", mu.toString());
+      return mu.toString();
     }),
   );
   return { estimate: list.resultSizeEstimate ?? ids.length, messages: msgs.map(summarize) };

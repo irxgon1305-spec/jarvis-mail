@@ -8,9 +8,40 @@ const PERSONAL = "owner.personal@gmail.example";
 const b64u = (s: string) => Buffer.from(s, "utf8").toString("base64url");
 const calls: Array<{ method: string; url: string; body?: string }> = [];
 
+function batchMock(body: string): Promise<Response> {
+  const paths = [...body.matchAll(/^GET (\S+)$/gm)].map((m) => m[1]);
+  const parts = paths.map((p, i) => {
+    const inner = p.includes("/messages/m1") ? m1 : { error: "nope" };
+    return `--resp\r\nContent-Type: application/http\r\nContent-ID: <response-item${i}>\r\n\r\nHTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n${JSON.stringify(inner)}\r\n`;
+  });
+  return Promise.resolve(new Response(parts.join("") + "--resp--", { status: 200, headers: { "content-type": "multipart/mixed; boundary=resp" } }));
+}
+
+const m1 = {
+  id: "m1",
+  threadId: "t1",
+  labelIds: ["INBOX", "UNREAD"],
+  snippet: "Can you confirm the date? It&#39;s Saturday",
+  payload: {
+    mimeType: "text/plain",
+    headers: [
+      { name: "From", value: "Ben Smith <ben@venue.example>" },
+      { name: "To", value: "owner@business.example, dana@venue.example" },
+      { name: "Subject", value: "Saturday event" },
+      { name: "Date", value: "Mon, 7 Dec 2026 10:00:00 -0500" },
+      { name: "Message-ID", value: "<orig@mail.example>" },
+    ],
+    body: { data: Buffer.from("Can you confirm the date?", "utf8").toString("base64url") },
+  },
+};
+
 function gmailMock(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
   const url = String(input);
   const method = init?.method ?? "GET";
+  if (url === "https://www.googleapis.com/batch/gmail/v1") {
+    calls.push({ method, url, body: String(init?.body) });
+    return batchMock(String(init?.body));
+  }
   calls.push({ method, url, body: init?.body ? String(init.body) : undefined });
   const ok = (v: unknown) => Promise.resolve(new Response(JSON.stringify(v), { status: 200, headers: { "content-type": "application/json" } }));
   if (url === "https://oauth2.googleapis.com/token") return ok({ access_token: "at-" + calls.length, expires_in: 3600 });
@@ -84,7 +115,9 @@ describe("MCP endpoint", () => {
     expect(j.result.isError).toBeFalsy();
     const data = JSON.parse(j.result.content[0].text) as Array<{ account: string; messages: Array<{ subject: string; unread: boolean }> }>;
     expect(data.map((d) => d.account)).toEqual(["business", "personal"]);
-    expect(data[0].messages[0]).toMatchObject({ subject: "Saturday event", unread: true });
+    expect(data[0].messages[0]).toMatchObject({ subject: "Saturday event", unread: true, snippet: "Can you confirm the date? It's Saturday" });
+    // One batch call per mailbox instead of one call per message.
+    expect(calls.filter((c) => c.url.includes("/batch/"))).toHaveLength(2);
     const refreshBodies = calls.filter((c) => c.url.includes("oauth2")).map((c) => new URLSearchParams(c.body).get("refresh_token"));
     expect(refreshBodies.sort()).toEqual(["rt-business", "rt-personal"]);
   });

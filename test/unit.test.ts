@@ -27,6 +27,12 @@ describe("crypto", () => {
 
 describe("gmail allowlist", () => {
   const base = "https://gmail.googleapis.com/gmail/v1/users/me";
+  it("only allows read-only inner requests in a batch", async () => {
+    const { batchGet } = await import("../src/gmail");
+    await expect(batchGet("t", [`${base}/settings/forwardingAddresses`])).rejects.toThrow(BlockedCallError);
+    expect(() => assertAllowed("POST", "https://www.googleapis.com/batch/gmail/v1?x=1")).toThrow(BlockedCallError);
+    expect(() => assertAllowed("POST", "https://www.googleapis.com/batch/other/v1")).toThrow(BlockedCallError);
+  });
   it("allows reads and draft creation", () => {
     expect(() => assertAllowed("GET", `${base}/messages?q=x`)).not.toThrow();
     expect(() => assertAllowed("GET", `${base}/messages/abc123`)).not.toThrow();
