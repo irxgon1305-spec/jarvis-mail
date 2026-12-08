@@ -1,0 +1,119 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { saveAccount } from "../src/accounts";
+import { mcpApiHandler } from "../src/mcp";
+import { fakeEnv } from "./helpers";
+
+const BIZ = "owner@business.example";
+const PERSONAL = "owner.personal@gmail.example";
+const b64u = (s: string) => Buffer.from(s, "utf8").toString("base64url");
+const calls: Array<{ method: string; url: string; body?: string }> = [];
+
+function gmailMock(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+  const url = String(input);
+  const method = init?.method ?? "GET";
+  calls.push({ method, url, body: init?.body ? String(init.body) : undefined });
+  const ok = (v: unknown) => Promise.resolve(new Response(JSON.stringify(v), { status: 200, headers: { "content-type": "application/json" } }));
+  if (url === "https://oauth2.googleapis.com/token") return ok({ access_token: "at-" + calls.length, expires_in: 3600 });
+  const u = new URL(url);
+  if (u.pathname.endsWith("/messages") && method === "GET") return ok({ messages: [{ id: "m1" }], resultSizeEstimate: 1 });
+  if (/\/messages\/m1$/.test(u.pathname)) {
+    return ok({
+      id: "m1",
+      threadId: "t1",
+      labelIds: ["INBOX", "UNREAD"],
+      snippet: "Can you confirm the date?",
+      payload: {
+        mimeType: "text/plain",
+        headers: [
+          { name: "From", value: "Ben Smith <ben@venue.example>" },
+          { name: "To", value: `${BIZ}, dana@venue.example` },
+          { name: "Subject", value: "Saturday event" },
+          { name: "Date", value: "Mon, 7 Dec 2026 10:00:00 -0500" },
+          { name: "Message-ID", value: "<orig@mail.example>" },
+        ],
+        body: { data: b64u("Can you confirm the date?") },
+      },
+    });
+  }
+  if (u.pathname.endsWith("/drafts") && method === "POST") return ok({ id: "d1", message: { id: "m2", threadId: "t1" } });
+  return Promise.resolve(new Response("unexpected " + url, { status: 500 }));
+}
+
+async function rpc(env: ReturnType<typeof fakeEnv>, body: unknown, owner = "owner@gmail.com") {
+  const req = new Request("https://jarvis-mail.test.workers.dev/mcp", {
+    method: "POST",
+    headers: { "content-type": "application/json", accept: "application/json, text/event-stream", "mcp-protocol-version": "2025-06-18" },
+    body: JSON.stringify(body),
+  });
+  const ctx = { props: { owner }, waitUntil() {}, passThroughOnException() {} } as never;
+  return mcpApiHandler.fetch(req, env, ctx);
+}
+
+describe("MCP endpoint", () => {
+  let env: ReturnType<typeof fakeEnv>;
+  beforeEach(async () => {
+    calls.length = 0;
+    vi.stubGlobal("fetch", vi.fn(gmailMock));
+    env = fakeEnv();
+    await saveAccount(env, { email: BIZ, label: "business", linkedAt: "2026-12-08T00:00:00Z", scopes: "" }, "rt-business");
+    await saveAccount(env, { email: PERSONAL, label: "personal", linkedAt: "2026-12-08T00:00:00Z", scopes: "" }, "rt-personal");
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("rejects a non-owner token", async () => {
+    const res = await rpc(env, { jsonrpc: "2.0", id: 1, method: "tools/list" }, "stranger@gmail.com");
+    expect(res.status).toBe(403);
+  });
+
+  it("initializes and lists exactly the five read/draft tools", async () => {
+    const init = await rpc(env, {
+      jsonrpc: "2.0", id: 1, method: "initialize",
+      params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "1" } },
+    });
+    expect(init.status).toBe(200);
+    const ij = (await init.json()) as { result: { serverInfo: { name: string } } };
+    expect(ij.result.serverInfo.name).toBe("jarvis-mail");
+    const res = await rpc(env, { jsonrpc: "2.0", id: 2, method: "tools/list" });
+    const j = (await res.json()) as { result: { tools: Array<{ name: string }> } };
+    expect(j.result.tools.map((t) => t.name).sort()).toEqual(["create_draft", "list_accounts", "read_email", "read_thread", "search_email"]);
+  });
+
+  it("searches all mailboxes, labelled per account", async () => {
+    const res = await rpc(env, { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "search_email", arguments: { query: "is:unread" } } });
+    const j = (await res.json()) as { result: { content: Array<{ text: string }>; isError?: boolean } };
+    expect(j.result.isError).toBeFalsy();
+    const data = JSON.parse(j.result.content[0].text) as Array<{ account: string; messages: Array<{ subject: string; unread: boolean }> }>;
+    expect(data.map((d) => d.account)).toEqual(["business", "personal"]);
+    expect(data[0].messages[0]).toMatchObject({ subject: "Saturday event", unread: true });
+    const refreshBodies = calls.filter((c) => c.url.includes("oauth2")).map((c) => new URLSearchParams(c.body).get("refresh_token"));
+    expect(refreshBodies.sort()).toEqual(["rt-business", "rt-personal"]);
+  });
+
+  it("saves a reply-all draft in the right mailbox and never sends", async () => {
+    const res = await rpc(env, {
+      jsonrpc: "2.0", id: 4, method: "tools/call",
+      params: { name: "create_draft", arguments: { account: "business", reply_to_message_id: "m1", reply_all: true, body: "Confirmed for Saturday." } },
+    });
+    const j = (await res.json()) as { result: { content: Array<{ text: string }>; isError?: boolean } };
+    expect(j.result.isError, j.result.content[0].text).toBeFalsy();
+    const out = JSON.parse(j.result.content[0].text);
+    expect(out).toMatchObject({ saved: "draft", sent: false, from: BIZ, subject: "Re: Saturday event", threadId: "t1" });
+    const draftCall = calls.find((c) => c.url.endsWith("/drafts"))!;
+    const payload = JSON.parse(draftCall.body!);
+    expect(payload.message.threadId).toBe("t1");
+    const raw = Buffer.from(payload.message.raw, "base64url").toString("utf8");
+    expect(raw).toContain(`From: ${BIZ}`);
+    expect(raw).toContain("To: Ben Smith <ben@venue.example>");
+    expect(raw).toContain("Cc: dana@venue.example");
+    expect(raw).not.toMatch(/Cc:.*owner@business\.example/);
+    expect(raw).toContain("In-Reply-To: <orig@mail.example>");
+    expect(calls.some((c) => /send|trash|modify|delete/i.test(c.url))).toBe(false);
+  });
+
+  it("explains unknown accounts", async () => {
+    const res = await rpc(env, { jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "read_email", arguments: { account: "nope", message_id: "m1" } } });
+    const j = (await res.json()) as { result: { content: Array<{ text: string }>; isError?: boolean } };
+    expect(j.result.isError).toBe(true);
+    expect(j.result.content[0].text).toContain(`business (${BIZ})`);
+  });
+});

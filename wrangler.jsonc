@@ -1,0 +1,22 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "jarvis-mail",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
+  "workers_dev": true,
+  "observability": { "enabled": true },
+  "vars": {
+    // This Worker's URL; wrangler prints it after the first deploy.
+    "PUBLIC_URL": "https://jarvis-mail.REPLACE_WITH_SUBDOMAIN.workers.dev",
+    // Google accounts allowed to connect Claude and manage mailboxes.
+    "OWNER_EMAILS": "REPLACE_WITH_YOUR_GOOGLE_ADDRESSES_COMMA_SEPARATED"
+  },
+  // Create with: npx wrangler kv namespace create OAUTH_KV  (and ACCOUNTS_KV), then paste the ids.
+  "kv_namespaces": [
+    { "binding": "OAUTH_KV", "id": "REPLACE_WITH_OAUTH_KV_ID" },
+    { "binding": "ACCOUNTS_KV", "id": "REPLACE_WITH_ACCOUNTS_KV_ID" }
+  ]
+  // Secrets (never in this file): GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, MASTER_KEY
+  //   npx wrangler secret put GOOGLE_CLIENT_ID   (etc.)
+}
