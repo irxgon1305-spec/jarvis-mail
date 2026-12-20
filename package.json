@@ -2,7 +2,7 @@
   "name": "jarvis-mail",
   "version": "0.1.0",
   "private": true,
-  "description": "Private multi-account Gmail MCP connector for Jarvis. Read + draft only; it cannot send.",
+  "description": "Private multi-account Gmail MCP connector for Jarvis. Read, draft and organize (labels, archive, spam); it cannot send without owner approval, trash or delete.",
   "type": "module",
   "scripts": {
     "dev": "wrangler dev",

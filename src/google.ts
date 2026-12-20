@@ -3,13 +3,17 @@ import { b64urlDecode } from "./crypto";
 import type { Env } from "./env";
 
 export const SIGN_IN_SCOPES = ["openid", "email"];
-// Read everything; create drafts. gmail.compose would technically allow sending,
-// but this code never calls a send endpoint (see gmailFetch's allowlist).
+// Read everything; create drafts; change labels (organize). gmail.compose and
+// gmail.modify would technically allow sending and trashing, but gmailFetch's
+// allowlist permits neither (sending only from the owner's approval page).
+// None of these scopes allows permanent deletion.
+export const MODIFY_SCOPE = "https://www.googleapis.com/auth/gmail.modify";
 export const MAILBOX_SCOPES = [
   "openid",
   "email",
   "https://www.googleapis.com/auth/gmail.readonly",
   "https://www.googleapis.com/auth/gmail.compose",
+  MODIFY_SCOPE,
 ];
 
 export function googleAuthUrl(

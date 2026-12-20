@@ -7,7 +7,7 @@ import { deleteAccount, listAccounts, normalizeLabel, saveAccount } from "./acco
 import { randomToken, sha256b64url, signPayload, verifyPayload } from "./crypto";
 import type { Env, OwnerProps } from "./env";
 import { isOwner } from "./env";
-import { MAILBOX_SCOPES, SIGN_IN_SCOPES, emailFromIdToken, exchangeCode, googleAuthUrl, revokeToken } from "./google";
+import { MAILBOX_SCOPES, MODIFY_SCOPE, SIGN_IN_SCOPES, emailFromIdToken, exchangeCode, googleAuthUrl, revokeToken } from "./google";
 import { approveGet, approvePost } from "./approve";
 import { esc, page } from "./html";
 import { mcpApiHandler } from "./mcp";
@@ -159,7 +159,7 @@ async function accountsPage(req: Request, env: Env): Promise<Response> {
   const rows = accts.length
     ? accts
         .map(
-          (a) => `<tr><td><strong>${esc(a.label)}</strong></td><td>${esc(a.email)}</td><td class="muted">${esc(a.linkedAt.slice(0, 10))}</td>
+          (a) => `<tr><td><strong>${esc(a.label)}</strong></td><td>${esc(a.email)}</td><td class="muted">${esc(a.linkedAt.slice(0, 10))}${(a.scopes ?? "").split(" ").includes(MODIFY_SCOPE) ? "" : '<br><span class="warn">Re-link to enable sorting</span>'}</td>
 <td><form method="post" action="/accounts/unlink"><input type="hidden" name="csrf" value="${csrf}"><input type="hidden" name="email" value="${esc(a.email)}"><button>Unlink</button></form></td></tr>`,
         )
         .join("")
