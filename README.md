@@ -16,6 +16,18 @@ you press Send yourself.
 | `read_thread` | A whole conversation |
 | `create_draft` | Saves a plain-text draft (new or reply / reply-all) in the chosen mailbox and returns a one-time approval link |
 | `request_send` | Returns a fresh approval link for an existing draft (e.g. one you edited) |
+| `list_labels` | Lists a mailbox's labels (system and your own) |
+| `create_label` | Creates a label (`Parent/Child` nests) |
+| `label_email` | Adds/removes labels, stars, marks read/unread, on message ids, thread ids or a search |
+| `archive_email` | Removes from the Inbox (kept in All Mail); `undo` moves back |
+| `mark_spam` | Moves to Spam (trains Gmail's filter); `undo` moves back |
+
+Organize tools take `message_ids` (up to 1000), `thread_ids` (up to 25) or a
+Gmail `query`. A query only previews the match count and a sample until it is
+called again with `apply: true` (cap 500 messages per call).
+
+It **cannot** trash or delete mail: there is no trash or delete endpoint in the
+allowlist, and label changes that add or remove `TRASH` are refused.
 
 ## Approve-to-send
 
@@ -26,10 +38,11 @@ From / To / Cc / Bcc / Subject / body, with a red warning if any recipient is in
 unchanged since the page loaded. Each send is logged in KV (`sent:*`, 180 days).
 
 Every Gmail call passes through an allowlist (`src/gmail.ts`, `assertAllowed`)
-that permits only read endpoints, draft creation and reading. `drafts/send` is
+that permits only read endpoints, draft creation and reading, and label
+changes (`labels`, `messages/batchModify`, `threads/{id}/modify`). `drafts/send` is
 reachable only with an `ApprovedSend` value, which only `src/approve.ts`
 creates after the checks above; a test asserts the MCP layer never references
-it. Delete, trash, modify, labels, forwarding and settings are unreachable.
+it. Delete, trash, forwarding, filters and settings are unreachable.
 
 ## Security model
 
@@ -41,7 +54,9 @@ it. Delete, trash, modify, labels, forwarding and settings are unreachable.
   `MASTER_KEY` secret; nothing is logged.
 - Unlinking a mailbox deletes its token and revokes it at Google.
 - Scopes requested per mailbox: `gmail.readonly`, `gmail.compose` (needed for
-  drafts), `openid`, `email`.
+  drafts), `gmail.modify` (labels, archive, spam), `openid`, `email`. None of
+  them allows permanent deletion. Mailboxes linked before `gmail.modify` was
+  added keep reading and drafting; re-link them on `/accounts` to sort.
 
 ## Develop
 

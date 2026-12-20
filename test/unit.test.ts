@@ -33,6 +33,19 @@ describe("gmail allowlist", () => {
     expect(() => assertAllowed("POST", "https://www.googleapis.com/batch/gmail/v1?x=1")).toThrow(BlockedCallError);
     expect(() => assertAllowed("POST", "https://www.googleapis.com/batch/other/v1")).toThrow(BlockedCallError);
   });
+  it("allows label changes but never moving to or from Trash", async () => {
+    const { assertSafeBody } = await import("../src/gmail");
+    expect(() => assertAllowed("GET", `${base}/labels`)).not.toThrow();
+    expect(() => assertAllowed("POST", `${base}/labels`)).not.toThrow();
+    expect(() => assertAllowed("POST", `${base}/messages/batchModify`)).not.toThrow();
+    expect(() => assertAllowed("POST", `${base}/threads/abc/modify`)).not.toThrow();
+    expect(() => assertAllowed("DELETE", `${base}/labels/Label_1`)).toThrow(BlockedCallError);
+    expect(() => assertAllowed("POST", `${base}/threads/abc/trash`)).toThrow(BlockedCallError);
+    expect(() => assertSafeBody(`${base}/messages/batchModify`, { ids: ["a"], addLabelIds: ["TRASH"] })).toThrow(BlockedCallError);
+    expect(() => assertSafeBody(`${base}/threads/abc/modify`, { removeLabelIds: ["trash"] })).toThrow(BlockedCallError);
+    expect(() => assertSafeBody(`${base}/messages/batchModify`, { addLabelIds: "TRASH" })).toThrow(BlockedCallError);
+    expect(() => assertSafeBody(`${base}/messages/batchModify`, { addLabelIds: ["SPAM"], removeLabelIds: ["INBOX"] })).not.toThrow();
+  });
   it("allows reads and draft creation", () => {
     expect(() => assertAllowed("GET", `${base}/messages?q=x`)).not.toThrow();
     expect(() => assertAllowed("GET", `${base}/messages/abc123`)).not.toThrow();

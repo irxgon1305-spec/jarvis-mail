@@ -66,6 +66,18 @@ function gmailMock(input: RequestInfo | URL, init?: RequestInit): Promise<Respon
       },
     });
   }
+  if (u.pathname.endsWith("/labels") && method === "GET") {
+    return ok({ labels: [
+      { id: "INBOX", name: "INBOX", type: "system" },
+      { id: "SPAM", name: "SPAM", type: "system" },
+      { id: "TRASH", name: "TRASH", type: "system" },
+      { id: "UNREAD", name: "UNREAD", type: "system" },
+      { id: "Label_7", name: "Jobs/Rejections", type: "user" },
+    ] });
+  }
+  if (u.pathname.endsWith("/labels") && method === "POST") return ok({ id: "Label_9", name: JSON.parse(String(init?.body)).name, type: "user" });
+  if (u.pathname.endsWith("/messages/batchModify")) return Promise.resolve(new Response(null, { status: 204 }));
+  if (/\/threads\/[^/]+\/modify$/.test(u.pathname)) return ok({ id: "t1" });
   if (u.pathname.endsWith("/drafts") && method === "POST") return ok({ id: "d1", message: { id: "m2", threadId: "t1" } });
   return Promise.resolve(new Response("unexpected " + url, { status: 500 }));
 }
@@ -96,7 +108,7 @@ describe("MCP endpoint", () => {
     expect(res.status).toBe(403);
   });
 
-  it("initializes and lists exactly the six read/draft tools", async () => {
+  it("initializes and lists exactly the read/draft/organize tools", async () => {
     const init = await rpc(env, {
       jsonrpc: "2.0", id: 1, method: "initialize",
       params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "1" } },
@@ -106,7 +118,10 @@ describe("MCP endpoint", () => {
     expect(ij.result.serverInfo.name).toBe("jarvis-mail");
     const res = await rpc(env, { jsonrpc: "2.0", id: 2, method: "tools/list" });
     const j = (await res.json()) as { result: { tools: Array<{ name: string }> } };
-    expect(j.result.tools.map((t) => t.name).sort()).toEqual(["create_draft", "list_accounts", "read_email", "read_thread", "request_send", "search_email"]);
+    expect(j.result.tools.map((t) => t.name).sort()).toEqual([
+      "archive_email", "create_draft", "create_label", "label_email", "list_accounts", "list_labels",
+      "mark_spam", "read_email", "read_thread", "request_send", "search_email",
+    ]);
   });
 
   it("searches all mailboxes, labelled per account", async () => {
@@ -148,5 +163,77 @@ describe("MCP endpoint", () => {
     const j = (await res.json()) as { result: { content: Array<{ text: string }>; isError?: boolean } };
     expect(j.result.isError).toBe(true);
     expect(j.result.content[0].text).toContain(`business (${BIZ})`);
+  });
+
+  describe("organize", () => {
+    const MODIFY = "openid email https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.compose https://www.googleapis.com/auth/gmail.modify";
+    const call = async (name: string, args: Record<string, unknown>) => {
+      const res = await rpc(env, { jsonrpc: "2.0", id: 9, method: "tools/call", params: { name, arguments: args } });
+      const j = (await res.json()) as { result: { content: Array<{ text: string }>; isError?: boolean } };
+      return { isError: !!j.result.isError, text: j.result.content[0].text };
+    };
+    const modifyBodies = () => calls.filter((c) => /modify$/i.test(c.url)).map((c) => ({ url: c.url, body: JSON.parse(c.body!) }));
+    beforeEach(async () => {
+      await saveAccount(env, { email: BIZ, label: "business", linkedAt: "2026-12-20T00:00:00Z", scopes: MODIFY }, "rt-business");
+    });
+
+    it("asks to re-link a mailbox linked before sorting existed", async () => {
+      const r = await call("archive_email", { account: "personal", message_ids: ["m1"] });
+      expect(r.isError).toBe(true);
+      expect(r.text).toMatch(/re-link/i);
+      expect(modifyBodies()).toHaveLength(0);
+      const accts = JSON.parse((await call("list_accounts", {})).text) as Array<{ label: string; can_organize: boolean }>;
+      expect(accts).toEqual(expect.arrayContaining([expect.objectContaining({ label: "business", can_organize: true }), expect.objectContaining({ label: "personal", can_organize: false })]));
+    });
+
+    it("archives messages by id with batchModify", async () => {
+      const r = await call("archive_email", { account: "business", message_ids: ["m1", "m2"] });
+      expect(r.isError, r.text).toBe(false);
+      expect(modifyBodies()).toEqual([{ url: expect.stringContaining("/messages/batchModify"), body: { ids: ["m1", "m2"], addLabelIds: [], removeLabelIds: ["INBOX"] } }]);
+    });
+
+    it("marks a thread as spam and back", async () => {
+      expect((await call("mark_spam", { account: "business", thread_ids: ["t1"] })).isError).toBe(false);
+      expect((await call("mark_spam", { account: "business", thread_ids: ["t1"], undo: true })).isError).toBe(false);
+      expect(modifyBodies().map((m) => m.body)).toEqual([
+        { addLabelIds: ["SPAM"], removeLabelIds: ["INBOX"] },
+        { addLabelIds: ["INBOX"], removeLabelIds: ["SPAM"] },
+      ]);
+    });
+
+    it("applies labels by name and marks read", async () => {
+      const r = await call("label_email", { account: "business", message_ids: ["m1"], add: ["jobs/rejections"], remove: ["UNREAD"] });
+      expect(r.isError, r.text).toBe(false);
+      expect(modifyBodies()[0].body).toMatchObject({ addLabelIds: ["Label_7"], removeLabelIds: ["UNREAD"] });
+    });
+
+    it("refuses to trash through labels, and unknown labels", async () => {
+      const t = await call("label_email", { account: "business", message_ids: ["m1"], add: ["TRASH"] });
+      expect(t.isError).toBe(true);
+      const u = await call("label_email", { account: "business", message_ids: ["m1"], add: ["Nope"] });
+      expect(u.text).toMatch(/create_label/);
+      expect(modifyBodies()).toHaveLength(0);
+    });
+
+    it("previews a search and changes nothing until apply: true", async () => {
+      const p = JSON.parse((await call("archive_email", { account: "business", query: "from:ben@venue.example" })).text);
+      expect(p).toMatchObject({ preview: true, applied: false, matched: 1 });
+      expect(modifyBodies()).toHaveLength(0);
+      const a = JSON.parse((await call("archive_email", { account: "business", query: "from:ben@venue.example", apply: true })).text);
+      expect(a).toMatchObject({ applied: true, messages_changed: 1 });
+      expect(modifyBodies()).toHaveLength(1);
+    });
+
+    it("creates a label once", async () => {
+      const r = JSON.parse((await call("create_label", { account: "business", name: "Jobs/Rejections" })).text);
+      expect(r.created).toBe(false);
+      const n = JSON.parse((await call("create_label", { account: "business", name: "Newsletters" })).text);
+      expect(n).toMatchObject({ created: true, label: { id: "Label_9", name: "Newsletters" } });
+    });
+
+    it("never calls trash, delete or send", async () => {
+      await call("archive_email", { account: "business", message_ids: ["m1"] });
+      expect(calls.some((c) => /trash|delete|send/i.test(c.url))).toBe(false);
+    });
   });
 });

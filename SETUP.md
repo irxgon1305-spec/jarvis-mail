@@ -51,7 +51,8 @@ irving@prstgevents.com keeps it under the business).
    **In production**. (Testing mode makes Google expire access every 7 days.)
    Do *not* submit for verification; a private app with a few users doesn't need it.
 5. **Data access → Add scopes:** `.../auth/gmail.readonly`,
-   `.../auth/gmail.compose`, `openid`, `.../auth/userinfo.email`.
+   `.../auth/gmail.compose`, `.../auth/gmail.modify`, `openid`,
+   `.../auth/userinfo.email`.
 6. **Clients → Create client → Web application**, name `Jarvis Mail`.
    Authorized redirect URIs:
    - `<URL>/callback`

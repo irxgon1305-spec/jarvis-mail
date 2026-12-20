@@ -1,6 +1,7 @@
 // Gmail API access. Every call goes through gmailFetch, which only permits
-// read endpoints and draft creation. There is deliberately no send, delete,
-// trash, modify or label code path in this connector.
+// read endpoints, draft creation and label changes (organize: labels, archive,
+// spam). There is deliberately no delete or trash code path, and sending is
+// reachable only from the owner's approval page.
 import { b64Encode, b64urlDecode, b64urlEncode } from "./crypto";
 
 const API = "https://gmail.googleapis.com/gmail/v1/users/me";
@@ -12,7 +13,16 @@ const ALLOWED: Array<{ method: string; path: RegExp }> = [
   { method: "GET", path: /^\/gmail\/v1\/users\/me\/threads\/[A-Za-z0-9_-]+$/ },
   { method: "POST", path: /^\/gmail\/v1\/users\/me\/drafts$/ },
   { method: "GET", path: /^\/gmail\/v1\/users\/me\/drafts\/[A-Za-z0-9_-]+$/ },
+  // Organize (gmail.modify): list/create labels, change labels on messages/threads.
+  { method: "GET", path: /^\/gmail\/v1\/users\/me\/labels$/ },
+  { method: "POST", path: /^\/gmail\/v1\/users\/me\/labels$/ },
+  { method: "POST", path: /^\/gmail\/v1\/users\/me\/messages\/batchModify$/ },
+  { method: "POST", path: /^\/gmail\/v1\/users\/me\/threads\/[A-Za-z0-9_-]+\/modify$/ },
 ];
+
+const MODIFY_PATH = /\/(messages\/batchModify|threads\/[A-Za-z0-9_-]+\/modify)$/;
+// Label changes may never move mail to Trash (or fake Sent/Draft state).
+const FORBIDDEN_LABELS = new Set(["TRASH", "SENT", "DRAFT", "CHAT"]);
 
 // Sending is only reachable with an ApprovedSend, which only src/approve.ts
 // creates, after the owner signed in and pressed Send on the approval page.
@@ -31,19 +41,43 @@ export function assertAllowed(method: string, url: string, approved?: ApprovedSe
   if (m === "POST" && `${u.origin}${u.pathname}` === BATCH_URL && !u.search) return;
   const isSend = approved !== undefined && m === SEND.method && SEND.path.test(u.pathname);
   if (u.origin !== "https://gmail.googleapis.com" || (!isSend && !ALLOWED.some((a) => a.method === m && a.path.test(u.pathname)))) {
-    throw new BlockedCallError(`Blocked Gmail call: ${m} ${u.pathname}. Jarvis Mail can only read and create drafts.`);
+    throw new BlockedCallError(`Blocked Gmail call: ${m} ${u.pathname}. Jarvis Mail can only read, create drafts and change labels.`);
+  }
+}
+
+/** Label changes are checked by body too: nothing may add or remove TRASH (no deleting by the back door). */
+export function assertSafeBody(url: string, body: unknown): void {
+  if (!MODIFY_PATH.test(new URL(url).pathname)) return;
+  const b = (body ?? {}) as { addLabelIds?: unknown; removeLabelIds?: unknown };
+  for (const list of [b.addLabelIds, b.removeLabelIds]) {
+    if (list === undefined) continue;
+    if (!Array.isArray(list)) throw new BlockedCallError("Blocked Gmail call: label lists must be arrays.");
+    for (const id of list) {
+      if (typeof id !== "string" || FORBIDDEN_LABELS.has(id.toUpperCase())) {
+        throw new BlockedCallError(`Blocked Gmail call: Jarvis Mail cannot add or remove the ${String(id)} label.`);
+      }
+    }
   }
 }
 
 export async function gmailFetch<T>(accessToken: string, method: "GET" | "POST", url: string, body?: unknown, approved?: ApprovedSend): Promise<T> {
   assertAllowed(method, url, approved);
+  assertSafeBody(url, body);
   const res = await fetch(url, {
     method,
     headers: { authorization: `Bearer ${accessToken}`, ...(body ? { "content-type": "application/json" } : {}) },
     body: body ? JSON.stringify(body) : undefined,
   });
-  if (!res.ok) throw new Error(`Gmail API ${res.status}: ${(await res.text()).slice(0, 500)}`);
-  return (await res.json()) as T;
+  if (!res.ok) {
+    const text = (await res.text()).slice(0, 500);
+    if (res.status === 403 && /insufficient|scope/i.test(text)) {
+      throw new Error("This mailbox was linked before sorting was added. Re-link it on the connector's /accounts page to grant the new permission.");
+    }
+    throw new Error(`Gmail API ${res.status}: ${text}`);
+  }
+  // batchModify and threads.modify can return an empty body.
+  const text = await res.text();
+  return (text ? JSON.parse(text) : {}) as T;
 }
 
 /**
@@ -372,4 +406,60 @@ export async function getDraft(token: string, draftId: string): Promise<DraftVie
 
 export async function sendDraft(token: string, approved: ApprovedSend): Promise<{ id: string; threadId: string }> {
   return gmailFetch(token, "POST", `${API}/drafts/send`, { id: approved.draftId }, approved);
+}
+
+// ---------- organize: labels, archive, spam ----------
+export interface GmailLabel { id: string; name: string; type?: "system" | "user"; messagesTotal?: number; messagesUnread?: number }
+
+export async function listLabels(token: string): Promise<GmailLabel[]> {
+  const r = await gmailFetch<{ labels?: GmailLabel[] }>(token, "GET", `${API}/labels`);
+  return (r.labels ?? []).map(({ id, name, type }) => ({ id, name, type }));
+}
+
+export async function createLabel(token: string, name: string): Promise<GmailLabel> {
+  const clean = name.trim();
+  if (!clean || clean.length > 225 || CRLF.test(clean)) throw new Error("Label name must be 1-225 characters on one line.");
+  const r = await gmailFetch<GmailLabel>(token, "POST", `${API}/labels`, { name: clean, labelListVisibility: "labelShow", messageListVisibility: "show" });
+  return { id: r.id, name: r.name, type: r.type };
+}
+
+// System labels the label tool may touch directly. INBOX and SPAM go through archive/spam tools.
+const SETTABLE_SYSTEM = new Set(["UNREAD", "STARRED", "IMPORTANT", "INBOX", "SPAM", "CATEGORY_PERSONAL", "CATEGORY_SOCIAL", "CATEGORY_PROMOTIONS", "CATEGORY_UPDATES", "CATEGORY_FORUMS"]);
+
+/** Map label names (case-insensitive) or ids to ids. Unknown names throw with a hint. */
+export function resolveLabelIds(labels: GmailLabel[], wanted: string[]): string[] {
+  return wanted.map((w) => {
+    const key = w.trim();
+    const hit = labels.find((l) => l.id === key) ?? labels.find((l) => l.name.toLowerCase() === key.toLowerCase());
+    if (!hit) throw new Error(`No label named "${w}" in this mailbox. Create it with create_label first, or use list_labels.`);
+    if (hit.type === "system" && !SETTABLE_SYSTEM.has(hit.id)) throw new Error(`The ${hit.id} label can't be changed by Jarvis Mail.`);
+    return hit.id;
+  });
+}
+
+/** Collect message ids matching a Gmail search, up to max. */
+export async function idsForQuery(token: string, query: string, max: number): Promise<{ ids: string[]; more: boolean }> {
+  if (!query.trim()) throw new Error("A search query is required (an empty query would match the whole mailbox).");
+  const ids: string[] = [];
+  let pageToken: string | undefined;
+  do {
+    const u = new URL(`${API}/messages`);
+    u.searchParams.set("q", query);
+    u.searchParams.set("maxResults", String(Math.min(500, max - ids.length)));
+    if (pageToken) u.searchParams.set("pageToken", pageToken);
+    const r = await gmailFetch<{ messages?: Array<{ id: string }>; nextPageToken?: string }>(token, "GET", u.toString());
+    ids.push(...(r.messages ?? []).map((m) => m.id));
+    pageToken = r.nextPageToken;
+  } while (pageToken && ids.length < max);
+  return { ids: ids.slice(0, max), more: !!pageToken };
+}
+
+export async function modifyMessages(token: string, ids: string[], add: string[], remove: string[]): Promise<void> {
+  for (let i = 0; i < ids.length; i += 1000) {
+    await gmailFetch(token, "POST", `${API}/messages/batchModify`, { ids: ids.slice(i, i + 1000), addLabelIds: add, removeLabelIds: remove });
+  }
+}
+
+export async function modifyThread(token: string, threadId: string, add: string[], remove: string[]): Promise<void> {
+  await gmailFetch(token, "POST", `${API}/threads/${encodeURIComponent(threadId)}/modify`, { addLabelIds: add, removeLabelIds: remove });
 }
